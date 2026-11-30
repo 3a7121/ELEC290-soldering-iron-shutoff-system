@@ -16,6 +16,8 @@ RED_LED = 22     # physical pin 15
 # Buzzer module signal pin
 BUZZER = 26                 # physical pin 37
 BUZZER_ACTIVE_HIGH = True   # set to False if the buzzer sounds when it should be quiet
+BUZZER_PASSIVE = True       # passive buzzer: needs a tone or it only clicks (False for an active buzzer)
+BUZZER_TONE_HZ = 2500       # pitch of that tone; try between 2000 and 4000 for the loudest
 
 # Buttons, each wired between the pin and ground
 KILL_BUTTON = 23    # physical pin 16
