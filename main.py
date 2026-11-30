@@ -3,32 +3,31 @@ main.py - soldering iron automatic shut-off: main loop + state machine.
 
 Hardware code lives in separate files, one per part; main.py only calls them:
     plug.py, heartbeat.py   smart plug control and the heartbeat to its watchdog script
-    object_detect.py        camera presence (PresenceMonitor)
+    heartbeat_watchdog.js   runs on the plug itself, cuts power if the heartbeats stop
+    config.py               plug IP and heartbeat settings
+    object_detect.py        camera presence (PresenceMonitor), needs models/detect.tflite
+    thermal.py              8x8 thermal camera, how hot the iron is
     buttons.py              kill and reset buttons
     display.py              TFT screen
     indicators.py           LEDs and buzzer
+    pins.py                 GPIO pin numbers for the parts above
 
-PLACEHOLDER:
-    read_temperature() is a placeholder for the temperature reading. It returns
-    a fixed 22 °C until the temperature sensor file (GY-906 / MLX90614) exists;
-    then it should call that file and return °C, or None if the sensor fails.
+Run on the Pi with:  python3 main.py
 """
 
+import importlib
 import math
 import time
 from datetime import datetime
 
 import heartbeat
 import plug
-from buttons import Buttons
-from display import Display
-from indicators import Indicators
 from object_detect import PresenceMonitor, CameraError
 
 LEAVE_AFTER = 2 # seconds without a detection before someone counts as gone (smooths missed frames)
 AWAY_TIMEOUT = 30 # seconds gone before the iron's power is cut
-HOT_TEMPERATURE = 50 # °C, at or above this the iron counts as hot (set this from your own readings)
-MAX_TEMPERATURE = 380 # °C, top of the MLX90614's range, so a reading this high can't be trusted
+HOT_TEMPERATURE = 50 # °C, if anything the thermal camera sees is this hot, the iron counts as hot
+MAX_TEMPERATURE = 380 # °C, far past what the thermal camera can measure, so a reading this high can't be trusted
 CHECK_INTERVAL = 0.2 # seconds between camera checks
 PLUG_STARTUP_GRACE = 30 # seconds after start before a missing heartbeat counts as a plug fault (plug rejoining Wi-Fi)
 
@@ -47,6 +46,7 @@ SCREEN_COLOURS = { # background colour for each state, as (red, green, blue)
 screen = None
 indicators = None
 buttons = None
+thermal = None # started by read_heat(); without it the system stays in FAULT
 
 
 def log(message):
@@ -70,9 +70,19 @@ def set_iron_power(on):
         return False
 
 
-def read_temperature():
-    return 22.0 # placeholder: pretends the iron is at room temperature
-    # return thermometer.read() GY-906 (MLX90614) infrared sensor in °C, or None if the sensor fails
+def read_heat():
+    """Hottest spot the thermal camera sees, in °C. None if it isn't working."""
+    global thermal
+    if thermal is None:
+        thermal = start("Thermal camera", "thermal", "ThermalCamera") # try again, e.g. after a reset
+        if thermal is None:
+            return None
+
+    hottest = thermal.hottest()
+    if hottest is None:
+        thermal.close()
+        thermal = None # start it fresh next time
+    return hottest
 
 
 def update_indicators(state, hot, line1, line2):
@@ -103,9 +113,11 @@ def check_buttons():
     return buttons.kill_pressed(), buttons.reset_pressed()
 
 
-def start(name, create):
+def start(name, module_name, class_name):
+    """Starts one piece of hardware. Returns None if its library or the part itself is missing."""
     try:
-        return create()
+        module = importlib.import_module(module_name)
+        return getattr(module, class_name)()
     except Exception as error:
         log(f"{name} not available ({error}), carrying on without it")
         return None
@@ -139,9 +151,9 @@ class Controller:
             self.fault("plug", now)
             return
 
-        temperature = read_temperature()
+        temperature = read_heat()
         if temperature is None:
-            self.fault("sensor", now)
+            self.fault("thermal", now) # without it there's no way to tell if the iron is hot
             return
         if temperature > MAX_TEMPERATURE:
             self.fault("overheat", now)
@@ -216,7 +228,7 @@ class Controller:
                 self.fault("plug", time.monotonic())
 
     def show(self, temperature, hot, now):
-        reading = f"Iron {temperature:.0f}C" if temperature is not None else "Iron ---C"
+        reading = f"Heat {temperature:.0f}C" if temperature is not None else "Heat ---C"
 
         if self.state == IDLE:
             lines = ("Ready", reading)
@@ -272,6 +284,8 @@ def shut_down(controller):
         indicators.close()
     if buttons:
         buttons.close()
+    if thermal:
+        thermal.close()
     if screen:
         if controller.state not in (FAULT, STOPPED): # a fault or stop message stays on screen
             screen.show("System stopped", "Iron power OFF")
@@ -280,9 +294,9 @@ def shut_down(controller):
 
 def main():
     global screen, indicators, buttons
-    screen = start("Screen", Display)
-    indicators = start("LEDs and buzzer", Indicators)
-    buttons = start("Buttons", Buttons)
+    screen = start("Screen", "display", "Display")
+    indicators = start("LEDs and buzzer", "indicators", "Indicators")
+    buttons = start("Buttons", "buttons", "Buttons")
     controller = Controller()
 
     try:
