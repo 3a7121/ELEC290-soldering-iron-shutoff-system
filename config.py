@@ -1,4 +1,4 @@
-PLUG_IP = "10.184.67.170"     # phone hotspot for now; change to the fixed IP on the Pi's network
+PLUG_IP = "10.43.0.5"         # static IP on solder-net, the Wi-Fi the Pi creates
 PLUG_SWITCH_ID = 0            # the plug has one switch, number 0
 PLUG_SCRIPT_ID = 1            # id of plug_watchdog.js in the plug's Scripts page
 HTTP_TIMEOUT_S = 2.0          # give up on a plug request after this long
