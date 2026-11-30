@@ -14,7 +14,9 @@ except ImportError:
 MODEL_PATH = Path(__file__).resolve().parent / "models" / "detect.tflite"
 PERSON_CLASS_ID = 0
 MIN_CONFIDENCE = 0.5
-CAMERA_TIMEOUT = 2.5
+CAMERA_TIMEOUT = 5  # seconds the camera can drop out (while reconnecting) before it counts as a fault
+RECONNECT_EVERY = 1  # seconds between attempts to reopen the camera during a dropout
+CAMERA_NAMES = Path("/dev/v4l/by-id")  # fixed camera names that survive a USB dropout
 
 ARRIVED = "arrived"
 LEFT = "left"
@@ -22,6 +24,10 @@ LEFT = "left"
 
 class CameraError(RuntimeError):
     pass
+
+
+def log(message):
+    print(f"[{datetime.now():%H:%M:%S}] {message}", flush=True)
 
 
 class PersonDetector:
@@ -62,30 +68,70 @@ class PresenceMonitor:
         self.leave_after = leave_after
         self.detector = PersonDetector()
 
-        self.camera = cv2.VideoCapture(camera_index)
-        if not self.camera.isOpened():
+        self.camera_index = camera_index
+        self.camera = None
+        if not self._open_camera():
             raise CameraError(f"Couldn't open camera {camera_index}")
-        self.camera.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-        self.camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-        self.camera.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
         self.person_present = False
         self.frame = None
         self.people = []
         self.last_seen = 0.0
         self.last_frame_time = time.monotonic()
+        self.dropped_since = None  # when the current dropout started, None while frames arrive
+        self.last_reconnect = 0.0
+
+    def _open_camera(self):
+        """Opens the camera, True if it worked. Tries its fixed name first, because after a
+        USB dropout the camera comes back as a new device and may get a different /dev/videoN."""
+        sources = [(str(name), cv2.CAP_V4L2) for name in sorted(CAMERA_NAMES.glob("*-video-index0"))]
+        sources.append((self.camera_index, cv2.CAP_ANY))
+        for source, backend in sources:
+            camera = cv2.VideoCapture(source, backend)
+            if camera.isOpened():
+                camera.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+                camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+                camera.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                self.camera = camera
+                return True
+            camera.release()
+        return False
+
+    def _reconnect(self):
+        """Closes the camera and opens it again (it may have dropped off USB and come straight back)."""
+        if self.camera is not None:
+            self.camera.release()
+            self.camera = None
+        if self._open_camera():
+            log("Camera reopened")
+
+    def _read(self):
+        return self.camera.read() if self.camera is not None else (False, None)
 
     def update(self):
         """Checks one frame. Returns ARRIVED, LEFT, or None."""
-        got_frame, frame = self.camera.read()
+        got_frame, frame = self._read()
         now = time.monotonic()
 
         if not got_frame:
-            if now - self.last_frame_time > CAMERA_TIMEOUT:
-                raise CameraError("Lost the camera feed")
-            time.sleep(0.05)
-            return None
+            if self.dropped_since is None:
+                self.dropped_since = now
+                log("Camera feed dropped, reconnecting")
+            if now - self.last_reconnect < RECONNECT_EVERY:
+                time.sleep(0.05)
+                return None
+            self.last_reconnect = now
+            self._reconnect()
+            got_frame, frame = self._read()
+            if not got_frame:
+                if now - self.dropped_since >= CAMERA_TIMEOUT:
+                    raise CameraError("Lost the camera feed")  # still gone after trying for CAMERA_TIMEOUT
+                time.sleep(0.05)
+                return None
 
+        if self.dropped_since is not None:
+            log(f"Camera feed back after {now - self.dropped_since:.1f} s")
+            self.dropped_since = None
         self.last_frame_time = now
         self.frame = frame
         self.people = self.detector.find_people(frame)
