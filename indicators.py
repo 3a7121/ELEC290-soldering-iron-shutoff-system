@@ -6,6 +6,11 @@ Status LEDs and buzzer.
     red     on           iron is hot
     red     fast blink   fault
     red     slow blink   stopped by the kill switch
+    buzzer  1 beep       away countdown started, or reset accepted
+    buzzer  fast beeps   last WARN_TIME seconds of the away countdown
+    buzzer  2 beeps      power has just been cut
+    buzzer  long beep    kill switch pressed
+    buzzer  slow beeps   fault, until reset
 Usage:
     from indicators import Indicators
     with Indicators() as panel:
@@ -60,6 +65,9 @@ class Indicators:
 
     def alarm(self):
         self.buzzer.beep(on_time=0.2, off_time=0.8)  # keeps going until quiet()
+
+    def warning(self):
+        self.buzzer.beep(on_time=0.15, off_time=0.35)  # faster than the alarm, keeps going until quiet()
 
     def quiet(self):
         self.buzzer.off()

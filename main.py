@@ -26,6 +26,7 @@ from object_detect import PresenceMonitor, CameraError
 
 LEAVE_AFTER = 2 # seconds without a detection before someone counts as gone (smooths missed frames)
 AWAY_TIMEOUT = 30 # seconds gone before the iron's power is cut
+WARN_TIME = 15 # buzzer warns for this many seconds before the cut-off (the end of AWAY_TIMEOUT)
 HOT_TEMPERATURE = 50 # °C, if anything the thermal camera sees is this hot, the iron counts as hot
 MAX_TEMPERATURE = 380 # °C, far past what the thermal camera can measure, so a reading this high can't be trusted
 CHECK_INTERVAL = 0.2 # seconds between camera checks
@@ -106,6 +107,14 @@ def alarm(on):
             indicators.quiet()
 
 
+def warning(on):
+    if indicators:
+        if on:
+            indicators.warning()
+        else:
+            indicators.quiet()
+
+
 def check_buttons():
     """Returns (kill pressed, reset pressed) since the last check."""
     if not buttons:
@@ -131,6 +140,7 @@ class Controller:
         self.power_on = False
         self.away_since = 0.0
         self.fault_reason = ""
+        self.warning_on = False # True while the away warning is beeping
         self.shown = None
         self.started = time.monotonic() # for the plug start-up grace period
         set_iron_power(False) # always start from a safe state
@@ -176,6 +186,9 @@ class Controller:
                 self.change_to(ACTIVE, now)
             elif now - self.away_since > AWAY_TIMEOUT:
                 self.change_to(COOLING, now)
+            elif now - self.away_since >= AWAY_TIMEOUT - WARN_TIME and not self.warning_on:
+                self.warning_on = True
+                warning(True) # keeps beeping until they come back or the power is cut
 
         elif self.state == COOLING:
             if person_present:
@@ -194,6 +207,10 @@ class Controller:
     def change_to(self, new_state, now):
         log(f"{self.state} -> {new_state}")
         old_state, self.state = self.state, new_state
+
+        if self.warning_on: # leaving AWAY: stop the warning, the beeps below may start a new sound
+            self.warning_on = False
+            warning(False)
 
         if new_state == ACTIVE:
             self.set_power(True)
