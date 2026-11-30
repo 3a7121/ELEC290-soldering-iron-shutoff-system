@@ -1,7 +1,7 @@
 """
 Status LEDs and buzzer.
     green   on           idle, safe
-    amber   on           iron powered, someone at the bench
+    amber   on           outlet on: someone at the bench, or standby (nobody there, iron switched off)
     amber   blinking     away countdown running
     red     on           iron is hot
     red     fast blink   fault
@@ -95,7 +95,7 @@ class Indicators:
         else:
             self.green.off()
 
-        if state == "ACTIVE":
+        if state in ("ACTIVE", "STANDBY"):
             self.amber.on()
         elif state == "AWAY":
             self.amber.blink(on_time=0.5, off_time=0.5)

@@ -31,12 +31,16 @@ HOT_TEMPERATURE = 50 # °C, if anything the thermal camera sees is this hot, the
 MAX_TEMPERATURE = 380 # °C, far past what the thermal camera can measure, so a reading this high can't be trusted
 CHECK_INTERVAL = 0.2 # seconds between camera checks
 PLUG_STARTUP_GRACE = 30 # seconds after start before a missing heartbeat counts as a plug fault (plug rejoining Wi-Fi)
+IRON_ON_CURRENT = 0.02 # amps; the iron counts as switched on while the plug measures at least this (measure yours, see the README)
+IRON_ON_WINDOW = 30 # seconds; it also counts as on if it drew that much at any point this recently (thermostats pulse the heater)
+CURRENT_CHECK_EVERY = 2 # seconds between current readings from the plug
 
-IDLE, ACTIVE, AWAY, COOLING, FAULT, STOPPED = "IDLE", "ACTIVE", "AWAY", "COOLING", "FAULT", "STOPPED"
+IDLE, ACTIVE, STANDBY, AWAY, COOLING, FAULT, STOPPED = "IDLE", "ACTIVE", "STANDBY", "AWAY", "COOLING", "FAULT", "STOPPED"
 
 SCREEN_COLOURS = { # background colour for each state, as (red, green, blue)
     IDLE: (0, 110, 0),
     ACTIVE: (170, 90, 0),
+    STANDBY: (0, 70, 140),
     AWAY: (170, 90, 0),
     COOLING: (150, 0, 0),
     STOPPED: (90, 0, 0),
@@ -57,18 +61,30 @@ def log(message):
 # ----- Hardware -----
 
 def set_iron_power(on):
-    """Switch the smart plug. Returns True if the plug accepted the command,
+    """Switch the smart plug, trying twice. Returns True if the plug accepted the command,
     False if it couldn't be reached (the caller treats that as a fault)."""
     log("Iron power ON" if on else "Iron power OFF")
+    for attempt in (1, 2):
+        try:
+            if on:
+                plug.turn_on()
+            else:
+                plug.turn_off()
+            return True
+        except plug.PlugError as error:
+            log(f"Plug error (try {attempt} of 2): {error}")
+            if attempt == 1:
+                time.sleep(0.5) # one dropped request shouldn't count as a fault
+    return False
+
+
+def read_current():
+    """Current flowing through the plug to the iron, in amps. None if the plug didn't answer."""
     try:
-        if on:
-            plug.turn_on()
-        else:
-            plug.turn_off()
-        return True
+        return plug.get_current()
     except plug.PlugError as error:
         log(f"Plug error: {error}")
-        return False
+        return None
 
 
 def read_heat():
@@ -141,6 +157,8 @@ class Controller:
         self.away_since = 0.0
         self.fault_reason = ""
         self.warning_on = False # True while the away warning is beeping
+        self.current_seen = 0.0 # last time the iron drew current (or might have)
+        self.last_current_check = 0.0
         self.shown = None
         self.started = time.monotonic() # for the plug start-up grace period
         set_iron_power(False) # always start from a safe state
@@ -178,12 +196,21 @@ class Controller:
                 self.change_to(COOLING, now) # hot with the power off, e.g. after a restart
 
         elif self.state == ACTIVE:
+            iron_on = self.iron_on(hot, now) # kept up to date, so it's known the moment they leave
             if not person_present:
-                self.change_to(AWAY, now)
+                self.change_to(AWAY if iron_on else STANDBY, now)
+
+        elif self.state == STANDBY:
+            if person_present:
+                self.change_to(ACTIVE, now)
+            elif self.iron_on(hot, now):
+                self.change_to(AWAY, now) # iron switched on (or hot) with nobody there: start the countdown
 
         elif self.state == AWAY:
             if person_present:
                 self.change_to(ACTIVE, now)
+            elif not self.iron_on(hot, now):
+                self.change_to(STANDBY, now) # iron switched off and cool: nothing to cut
             elif now - self.away_since > AWAY_TIMEOUT:
                 self.change_to(COOLING, now)
             elif now - self.away_since >= AWAY_TIMEOUT - WARN_TIME and not self.warning_on:
@@ -204,6 +231,16 @@ class Controller:
             self.change_to(FAULT, now)
         self.show(None, False, now)
 
+    def iron_on(self, hot, now):
+        """True if the iron is on: hot, or it drew current through the plug in the last
+        IRON_ON_WINDOW seconds. If the plug can't be read, the iron counts as on."""
+        if self.power_on and now - self.last_current_check >= CURRENT_CHECK_EVERY:
+            self.last_current_check = now
+            current = read_current()
+            if current is None or current >= IRON_ON_CURRENT:
+                self.current_seen = now
+        return hot or now - self.current_seen <= IRON_ON_WINDOW
+
     def change_to(self, new_state, now):
         log(f"{self.state} -> {new_state}")
         old_state, self.state = self.state, new_state
@@ -216,6 +253,8 @@ class Controller:
             self.set_power(True)
         elif new_state == AWAY:
             self.away_since = now # power stays on during the countdown
+        elif new_state == STANDBY:
+            pass # power stays on: the iron isn't drawing current, so there's nothing to cut
         else:
             self.set_power(False)
 
@@ -239,6 +278,8 @@ class Controller:
         if on != self.power_on:
             ok = set_iron_power(on)
             self.power_on = on
+            if on:
+                self.current_seen = time.monotonic() # counts as on until the plug says otherwise
             if not ok:
                 # Plug unreachable. If it can't be reached, heartbeats can't
                 # reach it either, so the plug cuts power itself within ~20 s.
@@ -251,6 +292,8 @@ class Controller:
             lines = ("Ready", reading)
         elif self.state == ACTIVE:
             lines = ("Power ON", reading)
+        elif self.state == STANDBY:
+            lines = ("Standby: iron off", reading)
         elif self.state == AWAY:
             seconds_left = max(0, math.ceil(AWAY_TIMEOUT - (now - self.away_since)))
             lines = (f"Away: off in {seconds_left}s", reading)
