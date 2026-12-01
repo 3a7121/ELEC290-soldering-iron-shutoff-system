@@ -42,7 +42,7 @@ The shut-off only runs while the iron is actually on. The plug measures the curr
 
 The main loop runs about five times a second. Each pass it sends a heartbeat to the plug (every 5 s), reads one camera frame, checks the buttons, reads the thermal camera and steps the state machine. While the outlet is on, it also reads the current through the plug every 2 s.
 
-The iron counts as **on** when the plug measures at least 0.02 A flowing to it; heat doesn't count. The current is read the moment the person leaves: if it's flowing, the countdown starts (AWAY); if not, the system goes to STANDBY. In STANDBY the current is read every 2 s and the countdown starts as soon as any flows, which also catches a temperature-controlled iron that was between heating pulses when the person left. Once started, the countdown runs to the cut unless someone comes back. If the plug can't be read, the iron counts as on.
+The iron counts as **on** when the plug measures at least 0.02 A flowing to it; heat doesn't count. The current is read the moment the person leaves: if it's flowing, the countdown starts (AWAY); if not, the system goes to STANDBY. In STANDBY the current is read every 2 s and the countdown starts as soon as any flows, which also catches a temperature-controlled iron that was between heating pulses when the person left. If no current flows for 6 s during the countdown (someone switched the iron off), the countdown stops and the system goes to STANDBY. If current comes back within 30 s, as it does when a temperature-controlled iron pauses its heater, the countdown carries on from where it was instead of restarting, so heater pauses can't put off the cut. If the plug can't be read, the iron counts as on.
 
 ```mermaid
 stateDiagram-v2
@@ -52,7 +52,8 @@ stateDiagram-v2
     ACTIVE --> AWAY: nobody for 2 s, current flowing
     ACTIVE --> STANDBY: nobody for 2 s, no current
     STANDBY --> ACTIVE: person seen
-    STANDBY --> AWAY: current starts flowing
+    STANDBY --> AWAY: current flowing
+    AWAY --> STANDBY: no current for 6 s
     AWAY --> ACTIVE: person back
     AWAY --> COOLING: 30 s away, power cut
     COOLING --> ACTIVE: person seen
@@ -184,6 +185,8 @@ All settings are constants at the top of each file. Change them, commit, then `g
 | `PLUG_STARTUP_GRACE` | `30` | Seconds after start before a missing heartbeat counts as a fault |
 | `IRON_ON_CURRENT` | `0.02` | Amps; the iron counts as on while the plug measures at least this |
 | `CURRENT_CHECK_EVERY` | `2` | Seconds between current readings from the plug |
+| `IRON_OFF_AFTER` | `6` | Seconds with no current during the countdown before it stops (iron switched off) |
+| `RESUME_WITHIN` | `30` | Seconds; current coming back this soon carries on with the paused countdown instead of restarting it |
 
 **`object_detect.py`: camera and detection**
 
@@ -344,7 +347,7 @@ What was built, compared with the CP2 architecture.
 
 | Area | CP2 design | Final implementation |
 |---|---|---|
-| Is the iron on | K-type thermocouple + MAX31855 on the iron stand, OR plug power above P_on (30 s average) | The plug's measured current only: at least 0.02 A means on. Leaving with no current flowing puts the system in STANDBY instead of starting the countdown, even if the iron is still hot. The thermal camera drives the hot warnings (COOLING screen, red LED) |
+| Is the iron on | K-type thermocouple + MAX31855 on the iron stand, OR plug power above P_on (30 s average) | The plug's measured current only: at least 0.02 A means on. Leaving with no current flowing puts the system in STANDBY instead of starting the countdown, even if the iron is still hot. Switching the iron off during the countdown cancels it. The thermal camera drives the hot warnings (COOLING screen, red LED) |
 | Presence | USB webcam, HC-SR04 ultrasonic backup | USB webcam only, TFLite person detection on the Pi. No ultrasonic backup |
 | Camera loss | Ultrasonic backup after 5 s, FAULT after 15 min | Reconnects by itself (USB dropouts were seen in testing); FAULT if still gone after 5 s |
 | States and timing | Idle, Attended, Grace (3 min), Warning (2 min), Cut Off, Fault | IDLE, ACTIVE, STANDBY, AWAY (30 s: 15 s quiet + 15 s warning), COOLING, STOPPED, FAULT |

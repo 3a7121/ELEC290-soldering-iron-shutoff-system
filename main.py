@@ -33,6 +33,8 @@ CHECK_INTERVAL = 0.2 # seconds between camera checks
 PLUG_STARTUP_GRACE = 30 # seconds after start before a missing heartbeat counts as a plug fault (plug rejoining Wi-Fi)
 IRON_ON_CURRENT = 0.02 # amps; the iron counts as on while the plug measures at least this (the screen shows the reading)
 CURRENT_CHECK_EVERY = 2 # seconds between current readings from the plug
+IRON_OFF_AFTER = 6 # seconds with no current during the countdown before the iron counts as switched off
+RESUME_WITHIN = 30 # seconds; if current comes back this soon (a heater pause), the countdown carries on instead of restarting
 
 IDLE, ACTIVE, STANDBY, AWAY, COOLING, FAULT, STOPPED = "IDLE", "ACTIVE", "STANDBY", "AWAY", "COOLING", "FAULT", "STOPPED"
 
@@ -158,6 +160,8 @@ class Controller:
         self.warning_on = False # True while the away warning is beeping
         self.current = None # latest reading of the current to the iron, in amps (None: no reading, or it failed)
         self.last_current_check = 0.0
+        self.current_on_at = 0.0 # last time current was seen flowing to the iron
+        self.countdown_paused_at = None # when the countdown was paused because the current stopped
         self.shown = None
         self.started = time.monotonic() # for the plug start-up grace period
         set_iron_power(False) # always start from a safe state
@@ -205,12 +209,14 @@ class Controller:
             if person_present:
                 self.change_to(ACTIVE, now)
             elif self.iron_drawing():
-                self.change_to(AWAY, now) # current started flowing with nobody there: start the countdown
+                self.change_to(AWAY, now) # current flowing with nobody there: start the countdown, or carry on with a paused one
 
         elif self.state == AWAY:
-            self.read_iron_current(now) # for the screen; once started, the countdown runs until they come back
+            self.read_iron_current(now)
             if person_present:
                 self.change_to(ACTIVE, now)
+            elif now - self.current_on_at >= IRON_OFF_AFTER:
+                self.change_to(STANDBY, now) # iron switched off during the countdown: nothing to cut
             elif now - self.away_since > AWAY_TIMEOUT:
                 self.change_to(COOLING, now)
             elif now - self.away_since >= AWAY_TIMEOUT - WARN_TIME and not self.warning_on:
@@ -236,6 +242,8 @@ class Controller:
         if self.power_on and (fresh or now - self.last_current_check >= CURRENT_CHECK_EVERY):
             self.last_current_check = now
             self.current = read_current()
+            if self.iron_drawing():
+                self.current_on_at = now
 
     def iron_drawing(self):
         """True if the latest reading shows current flowing to the iron. Heat doesn't count.
@@ -245,6 +253,8 @@ class Controller:
     def change_to(self, new_state, now):
         log(f"{self.state} -> {new_state}")
         old_state, self.state = self.state, new_state
+        paused_at = self.countdown_paused_at
+        self.countdown_paused_at = now if (old_state == AWAY and new_state == STANDBY) else None
 
         if self.warning_on: # leaving AWAY: stop the warning, the beeps below may start a new sound
             self.warning_on = False
@@ -252,8 +262,10 @@ class Controller:
 
         if new_state == ACTIVE:
             self.set_power(True)
-        elif new_state == AWAY:
-            self.away_since = now # power stays on during the countdown
+        elif new_state == AWAY: # power stays on during the countdown
+            if paused_at is None or now - paused_at > RESUME_WITHIN:
+                self.away_since = now # start the countdown
+            # otherwise carry on with the paused countdown, so heater pauses can't put off the cut
         elif new_state == STANDBY:
             pass # power stays on: the iron isn't drawing current, so there's nothing to cut
         else:
@@ -270,7 +282,7 @@ class Controller:
         elif old_state in (FAULT, STOPPED):
             alarm(False)
             beep() # reset accepted
-        elif new_state == AWAY:
+        elif new_state == AWAY and self.away_since == now:
             beep() # countdown started
         elif new_state == COOLING and old_state == AWAY:
             beep(times=2) # power has just been cut
