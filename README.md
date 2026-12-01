@@ -4,7 +4,7 @@ ELEC 290 group project (Queen's University, Fall 2026).
 
 A Raspberry Pi 4B watches one soldering workstation. A USB camera checks whether someone is at the bench and an 8×8 thermal camera checks whether the iron is hot. When the person walks away, the Pi counts down 30 seconds, warning with a buzzer for the last 15, then cuts power to the iron through a Shelly smart plug. A script running on the plug itself is the last line of defence: if the Pi crashes, hangs or drops off Wi-Fi, the plug switches the iron off within about 20 seconds.
 
-The shut-off only runs while the iron is actually on. The plug measures the current flowing to the iron; if it draws none and the iron isn't hot, walking away puts the system in standby instead, with the outlet left on and no countdown.
+The shut-off only runs while the iron is actually on. The plug measures the current flowing to the iron; if none is flowing when the person walks away, the system goes to standby instead, with the outlet left on and no countdown or warning, even if the iron is still hot.
 
 ## Contents
 
@@ -42,18 +42,17 @@ The shut-off only runs while the iron is actually on. The plug measures the curr
 
 The main loop runs about five times a second. Each pass it sends a heartbeat to the plug (every 5 s), reads one camera frame, checks the buttons, reads the thermal camera and steps the state machine. While the outlet is on, it also reads the current through the plug every 2 s.
 
-The iron counts as **on** if the thermal camera sees 50 °C or more, or if it drew at least 0.02 A through the plug at any point in the last 30 s. The 30 s window is there because temperature-controlled irons switch their heater on and off. If the plug can't be read, the iron counts as on.
+The iron counts as **on** when the plug measures at least 0.02 A flowing to it; heat doesn't count. The current is read the moment the person leaves: if it's flowing, the countdown starts (AWAY); if not, the system goes to STANDBY. In STANDBY the current is read every 2 s and the countdown starts as soon as any flows, which also catches a temperature-controlled iron that was between heating pulses when the person left. Once started, the countdown runs to the cut unless someone comes back. If the plug can't be read, the iron counts as on.
 
 ```mermaid
 stateDiagram-v2
     [*] --> IDLE: start, plug forced OFF
     IDLE --> ACTIVE: person seen
     IDLE --> COOLING: hot with nobody there
-    ACTIVE --> AWAY: nobody for 2 s, iron on
-    ACTIVE --> STANDBY: nobody for 2 s, iron off
+    ACTIVE --> AWAY: nobody for 2 s, current flowing
+    ACTIVE --> STANDBY: nobody for 2 s, no current
     STANDBY --> ACTIVE: person seen
-    STANDBY --> AWAY: iron turned on or hot
-    AWAY --> STANDBY: iron off and cool
+    STANDBY --> AWAY: current starts flowing
     AWAY --> ACTIVE: person back
     AWAY --> COOLING: 30 s away, power cut
     COOLING --> ACTIVE: person seen
@@ -68,7 +67,7 @@ From any state, the kill button goes to **STOPPED** and a problem with the plug,
 |---|---|---|
 | IDLE | Nobody there, iron cool | Off |
 | ACTIVE | Someone at the bench | On |
-| STANDBY | Nobody there, but the iron is switched off (no current, not hot) | On |
+| STANDBY | Nobody there, and no current is flowing to the iron (switched off) | On |
 | AWAY | Person left, 30 s countdown (quiet for 15 s, then buzzer warning) | On |
 | COOLING | Power cut but the iron is still hot (50 °C or more) | Off |
 | STOPPED | Kill button pressed | Off |
@@ -184,7 +183,6 @@ All settings are constants at the top of each file. Change them, commit, then `g
 | `CHECK_INTERVAL` | `0.2` | Seconds between loop passes |
 | `PLUG_STARTUP_GRACE` | `30` | Seconds after start before a missing heartbeat counts as a fault |
 | `IRON_ON_CURRENT` | `0.02` | Amps; the iron counts as on while the plug measures at least this |
-| `IRON_ON_WINDOW` | `30` | Seconds; the iron also counts as on if it drew that current this recently |
 | `CURRENT_CHECK_EVERY` | `2` | Seconds between current readings from the plug |
 
 **`object_detect.py`: camera and detection**
@@ -330,7 +328,7 @@ Stop the service before running `main.py` or any self-test by hand; two copies w
 | STOPPED | "STOPPED / Press reset" | Red slow blink | 1 long beep |
 | FAULT | "FAULT: *reason* / Fix, then reset" on red | Red fast blink | Slow repeating beeps until reset |
 
-The red LED is on whenever the thermal camera sees 50 °C or more. Pressing reset after a stop or fault gives one short beep. The second line of the screen shows the hottest temperature in view ("Heat 25C").
+The red LED is on whenever the thermal camera sees 50 °C or more. Pressing reset after a stop or fault gives one short beep. The second line of the screen shows the hottest temperature in view ("Heat 25C") and, while the outlet is on, the current flowing to the iron ("0.33A").
 
 | Fault | Cause |
 |---|---|
@@ -346,7 +344,7 @@ What was built, compared with the CP2 architecture.
 
 | Area | CP2 design | Final implementation |
 |---|---|---|
-| Is the iron on | K-type thermocouple + MAX31855 on the iron stand, OR plug power above P_on (30 s average) | Thermal camera sees at least 50 °C, OR the plug measured at least 0.02 A in the last 30 s. When the iron is off, leaving puts the system in STANDBY instead of starting the countdown |
+| Is the iron on | K-type thermocouple + MAX31855 on the iron stand, OR plug power above P_on (30 s average) | The plug's measured current only: at least 0.02 A means on. Leaving with no current flowing puts the system in STANDBY instead of starting the countdown, even if the iron is still hot. The thermal camera drives the hot warnings (COOLING screen, red LED) |
 | Presence | USB webcam, HC-SR04 ultrasonic backup | USB webcam only, TFLite person detection on the Pi. No ultrasonic backup |
 | Camera loss | Ultrasonic backup after 5 s, FAULT after 15 min | Reconnects by itself (USB dropouts were seen in testing); FAULT if still gone after 5 s |
 | States and timing | Idle, Attended, Grace (3 min), Warning (2 min), Cut Off, Fault | IDLE, ACTIVE, STANDBY, AWAY (30 s: 15 s quiet + 15 s warning), COOLING, STOPPED, FAULT |
@@ -377,7 +375,8 @@ Covers the requirements named in the CP2 architecture notes; the RTM owner shoul
 - **Every start begins with the plug off,** so a restart never turns the iron back on by itself.
 - **Power the Pi from an outlet the plug doesn't switch.**
 - **A welded relay isn't detected.** The code doesn't check that the outlet really turned off. `plug.get_status()` and `plug.get_power()` could be used to add that check.
-- **Calibrate `IRON_ON_CURRENT` on the lab's irons.** With the system running and someone at the bench (outlet on), print the current once a second from the code folder: `for i in $(seq 10); do python3 -c "import plug; print(plug.get_current(), 'A')"; sleep 1; done`. Do it with the iron switched off, heating up, and idling at temperature, and set the threshold between the "off" reading and the lowest "on" reading. Too high, and an idling iron could be treated as off; the thermal camera is the backup for that case.
+- **Calibrate `IRON_ON_CURRENT` on the lab's irons.** While the outlet is on, the screen's second line shows the current flowing to the iron. Read it with the iron switched off, heating up, and idling at temperature, and set the threshold between the "off" reading and the lowest "on" reading. If it's too high, an idling iron could be treated as off and never be cut.
+- **A hot iron that's switched off is left powered.** Only current decides, so leaving a switched-off hot iron goes to STANDBY with the outlet on. The red LED still shows it's hot.
 - **The thermal camera sees everything in view.** Any object at 50 °C or more counts as a hot iron, and the 50 °C threshold should be checked against the lab's irons.
 - **One workstation per system.** The camera and thermal camera watch a single bench.
 - **No hardware watchdog.** systemd restarts the program if it crashes, but a frozen Pi relies on the plug watchdog.
