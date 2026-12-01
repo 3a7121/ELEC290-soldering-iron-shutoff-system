@@ -40,7 +40,9 @@ The shut-off only runs while the iron is actually on. The plug measures the curr
                                            for 20 s -> outlet off
 ```
 
-The main loop runs about five times a second. Each pass it sends a heartbeat to the plug (every 5 s), reads one camera frame, checks the buttons, reads the thermal camera and steps the state machine. While the outlet is on, it also reads the current through the plug every 2 s.
+The main loop runs about five times a second. Each pass it sends a heartbeat to the plug (every 5 s), takes the newest camera frame, checks the buttons, reads the thermal camera and steps the state machine. While the outlet is on, it also reads the current through the plug every 2 s.
+
+The camera is read in its own background thread. A camera that hangs or drops off USB (which can take it about 10 s to recover from) never holds up the main loop, so heartbeats, buttons and the plug carry on while it reconnects. If the main loop itself hangs, the heartbeats still stop and the plug's watchdog still cuts the power.
 
 The iron counts as **on** when the plug measures at least 0.02 A flowing to it; heat doesn't count. The current is read the moment the person leaves: if it's flowing, the countdown starts (AWAY); if not, the system goes to STANDBY. In STANDBY the current is read every 2 s and the countdown starts as soon as any flows, which also catches a temperature-controlled iron that was between heating pulses when the person left. If no current flows for 6 s during the countdown (someone switched the iron off), the countdown stops and the system goes to STANDBY. If current comes back within 30 s, as it does when a temperature-controlled iron pauses its heater, the countdown carries on from where it was instead of restarting, so heater pauses can't put off the cut. If the plug can't be read, the iron counts as on.
 
@@ -145,7 +147,7 @@ config.py               plug address and heartbeat settings
 plug.py                 Shelly plug control: turn_on, turn_off, get_status, get_power ...
 heartbeat.py            "I'm alive" heartbeat to the plug every 5 s
 heartbeat_watchdog.js   runs ON the plug: outlet off if heartbeats stop for 20 s
-object_detect.py        USB camera + TFLite person detection, reconnects after USB dropouts
+object_detect.py        USB camera (read in a background thread) + TFLite person detection, reconnects after USB dropouts
 thermal.py              8x8 thermal camera driver
 display.py              GMT020-02 screen driver
 indicators.py           LEDs and buzzer (tone for a passive buzzer)
@@ -195,7 +197,9 @@ All settings are constants at the top of each file. Change them, commit, then `g
 | `MODEL_PATH` | `models/detect.tflite` | Detection model, next to the code |
 | `PERSON_CLASS_ID` | `0` | Model class that means "person" |
 | `MIN_CONFIDENCE` | `0.5` | Ignore detections below this score |
-| `CAMERA_TIMEOUT` | `5` | Seconds the camera can drop out (while reconnecting) before FAULT: camera |
+| `CAMERA_TIMEOUT` | `15` | Seconds with no picture (while the camera reconnects in the background) before FAULT: camera |
+| `DROPOUT_AFTER` | `1` | Seconds with no new picture before a dropout is logged |
+| `FRAME_WAIT` | `0.2` | Longest the main loop waits for a new picture |
 | `RECONNECT_EVERY` | `1` | Seconds between reconnect attempts during a dropout |
 | `CAMERA_NAMES` | `/dev/v4l/by-id` | Where to find the camera's fixed name |
 
@@ -338,7 +342,7 @@ The red LED is on whenever the thermal camera sees 50 °C or more. Pressing rese
 | `FAULT: plug` | No heartbeat answer for 10 s (after the 30 s start-up grace), or the plug refused a command twice in a row |
 | `FAULT: thermal` | Thermal camera not answering on I²C |
 | `FAULT: overheat` | Reading above 380 °C, which the sensor can't really measure, so it's treated as faulty |
-| `FAULT: camera` | No picture for 5 s even after reconnecting, or the camera can't be opened |
+| `FAULT: camera` | No picture for 15 s even after reconnecting, or the camera can't be opened |
 | `FAULT: model` | `models/detect.tflite` is missing; the program shows this and exits |
 
 ## Final implementation decisions
@@ -349,7 +353,7 @@ What was built, compared with the CP2 architecture.
 |---|---|---|
 | Is the iron on | K-type thermocouple + MAX31855 on the iron stand, OR plug power above P_on (30 s average) | The plug's measured current only: at least 0.02 A means on. Leaving with no current flowing puts the system in STANDBY instead of starting the countdown, even if the iron is still hot. Switching the iron off during the countdown cancels it. The thermal camera drives the hot warnings (COOLING screen, red LED) |
 | Presence | USB webcam, HC-SR04 ultrasonic backup | USB webcam only, TFLite person detection on the Pi. No ultrasonic backup |
-| Camera loss | Ultrasonic backup after 5 s, FAULT after 15 min | Reconnects by itself (USB dropouts were seen in testing); FAULT if still gone after 5 s |
+| Camera loss | Ultrasonic backup after 5 s, FAULT after 15 min | Camera read in a background thread so a stuck camera can't delay the heartbeats; it reconnects by itself (USB dropouts and ~10 s stalls were seen in testing); FAULT if no picture for 15 s |
 | States and timing | Idle, Attended, Grace (3 min), Warning (2 min), Cut Off, Fault | IDLE, ACTIVE, STANDBY, AWAY (30 s: 15 s quiet + 15 s warning), COOLING, STOPPED, FAULT |
 | Buttons | Reset only | Kill button (STOPPED) and reset button (clears STOPPED or FAULT) |
 | After a restart | Start in Cut Off | Start in IDLE with the plug forced OFF; goes to COOLING if the iron is still hot |
@@ -370,7 +374,7 @@ Covers the requirements named in the CP2 architecture notes; the RTM owner shoul
 | R2 | Buzzer warning for the last 15 s of the away countdown; stops when the person returns or the power is cut | `main.py` (AWAY, `WARN_TIME`), `indicators.py` |
 | R3 | Iron power switched by the Shelly Plug US Gen4 over its local HTTP API | `plug.py`, `config.py` |
 | R4 | Camera frames are processed in memory on the Pi; no frames are saved or sent anywhere, and the log holds only text | `object_detect.py` |
-| R5 | Power cut 30 s after the person leaves while the iron is on; plug cuts power itself about 20 s after the Pi stops; camera loss cuts power after 5 s (FAULT) | `main.py`, `heartbeat.py`, `heartbeat_watchdog.js`, `object_detect.py` |
+| R5 | Power cut 30 s after the person leaves while the iron is on; plug cuts power itself about 20 s after the Pi stops; camera loss cuts power after 15 s (FAULT) | `main.py`, `heartbeat.py`, `heartbeat_watchdog.js`, `object_detect.py` |
 
 ## Safety notes and known limitations
 

@@ -1,3 +1,4 @@
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -14,7 +15,9 @@ except ImportError:
 MODEL_PATH = Path(__file__).resolve().parent / "models" / "detect.tflite"
 PERSON_CLASS_ID = 0
 MIN_CONFIDENCE = 0.5
-CAMERA_TIMEOUT = 5  # seconds the camera can drop out (while reconnecting) before it counts as a fault
+CAMERA_TIMEOUT = 15  # seconds with no picture before it counts as a fault (a stuck camera can take ~10 s to give up)
+DROPOUT_AFTER = 1  # seconds with no new picture before a dropout is logged
+FRAME_WAIT = 0.2  # longest update() waits for a new picture
 RECONNECT_EVERY = 1  # seconds between attempts to reopen the camera during a dropout
 CAMERA_NAMES = Path("/dev/v4l/by-id")  # fixed camera names that survive a USB dropout
 
@@ -62,14 +65,17 @@ class PersonDetector:
 
 
 class PresenceMonitor:
-    """Tracks whether someone is in front of the camera. Call update() in a loop."""
+    """Tracks whether someone is in front of the camera. Call update() in a loop.
+
+    The camera is read in a background thread, so a camera that hangs or drops off USB
+    never holds up the caller's loop, which also sends the plug's heartbeats."""
 
     def __init__(self, camera_index=0, leave_after=2.0):
         self.leave_after = leave_after
         self.detector = PersonDetector()
 
         self.camera_index = camera_index
-        self.camera = None
+        self.camera = None  # used only by the reader thread once it has started
         if not self._open_camera():
             raise CameraError(f"Couldn't open camera {camera_index}")
 
@@ -79,15 +85,21 @@ class PresenceMonitor:
         self.last_seen = 0.0
         self.last_frame_time = time.monotonic()
         self.dropped_since = None  # when the current dropout started, None while frames arrive
-        self.last_reconnect = 0.0
+
+        self._latest = None  # newest frame from the reader thread, None once update() has taken it
+        self._lock = threading.Lock()
+        self._new_frame = threading.Event()
+        self._stop = threading.Event()
+        self._reader = threading.Thread(target=self._read_frames, daemon=True)
+        self._reader.start()
 
     def _open_camera(self):
         """Opens the camera, True if it worked. Tries its fixed name first, because after a
         USB dropout the camera comes back as a new device and may get a different /dev/videoN."""
-        sources = [(str(name), cv2.CAP_V4L2) for name in sorted(CAMERA_NAMES.glob("*-video-index0"))]
-        sources.append((self.camera_index, cv2.CAP_ANY))
-        for source, backend in sources:
-            camera = cv2.VideoCapture(source, backend)
+        sources = [str(name) for name in sorted(CAMERA_NAMES.glob("*-video-index0"))]
+        sources.append(self.camera_index)
+        for source in sources:
+            camera = cv2.VideoCapture(source, cv2.CAP_V4L2)  # V4L2 only: trying every backend is slow
             if camera.isOpened():
                 camera.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
                 camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
@@ -108,26 +120,42 @@ class PresenceMonitor:
     def _read(self):
         return self.camera.read() if self.camera is not None else (False, None)
 
+    def _read_frames(self):
+        """Reader thread: keeps the newest frame, and reopens the camera when it stops giving any.
+        A read can hang for several seconds when the camera stalls; only this thread waits for it."""
+        last_reconnect = 0.0
+        try:
+            while not self._stop.is_set():
+                got_frame, frame = self._read()
+                if got_frame:
+                    with self._lock:
+                        self._latest = frame
+                    self._new_frame.set()
+                elif time.monotonic() - last_reconnect >= RECONNECT_EVERY:
+                    last_reconnect = time.monotonic()
+                    self._reconnect()
+                else:
+                    self._stop.wait(0.05)
+        finally:
+            if self.camera is not None:
+                self.camera.release()
+                self.camera = None
+
     def update(self):
-        """Checks one frame. Returns ARRIVED, LEFT, or None."""
-        got_frame, frame = self._read()
+        """Checks the newest frame. Returns ARRIVED, LEFT, or None. Waits at most FRAME_WAIT for the camera."""
+        self._new_frame.wait(FRAME_WAIT)
+        with self._lock:
+            frame, self._latest = self._latest, None
+            self._new_frame.clear()
         now = time.monotonic()
 
-        if not got_frame:
-            if self.dropped_since is None:
-                self.dropped_since = now
+        if frame is None:  # no new frame since last time
+            if now - self.last_frame_time >= DROPOUT_AFTER and self.dropped_since is None:
+                self.dropped_since = self.last_frame_time
                 log("Camera feed dropped, reconnecting")
-            if now - self.last_reconnect < RECONNECT_EVERY:
-                time.sleep(0.05)
-                return None
-            self.last_reconnect = now
-            self._reconnect()
-            got_frame, frame = self._read()
-            if not got_frame:
-                if now - self.dropped_since >= CAMERA_TIMEOUT:
-                    raise CameraError("Lost the camera feed")  # still gone after trying for CAMERA_TIMEOUT
-                time.sleep(0.05)
-                return None
+            if now - self.last_frame_time > CAMERA_TIMEOUT:
+                raise CameraError("Lost the camera feed")  # nothing even after the reader thread kept trying
+            return None
 
         if self.dropped_since is not None:
             log(f"Camera feed back after {now - self.dropped_since:.1f} s")
@@ -148,9 +176,9 @@ class PresenceMonitor:
         return None
 
     def close(self):
-        if self.camera is not None:
-            self.camera.release()
-            self.camera = None
+        """Stops the reader thread, which closes the camera. If a read is stuck, the thread closes it when the read gives up."""
+        self._stop.set()
+        self._reader.join(timeout=2)
 
     def __enter__(self):
         return self
